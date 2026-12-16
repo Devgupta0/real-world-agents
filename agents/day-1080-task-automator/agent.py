@@ -1,146 +1,104 @@
 #!/usr/bin/env python3
 """
-Task Automator
-
-A small command‑line utility that moves files older than a given number of days
-from a source directory to an archive directory.  This helps keep download or
-workspace folders tidy without manual effort.
+Task Automator: Clean up old files in a directory.
 
 Usage:
-  python task_automator.py /path/to/source /path/to/archive [options]
+  python task_automator.py --path /tmp/logs --days 30 [--dry-run]
 
 Options:
-  -d, --days N       Age threshold in days (default: 30)
-  --dry-run          Show what would be moved without performing any changes
-  -v, --verbose      Print detailed actions
-  -h, --help         Show this help message and exit
+  --path      Directory to scan for old files (required).
+  --days      Delete files older than this many days (required, integer).
+  --dry-run   Show what would be deleted without actually removing files.
+  -h, --help  Show this help message and exit.
+
+The script removes (or lists, with --dry-run) regular files whose
+modification time is older than the specified number of days.
+Errors such as missing directories or permission problems are reported
+gracefully. No secrets are required; any optional configuration can be
+provided via environment variables if needed.
 """
 
 import argparse
 import os
-import shutil
 import sys
 import time
-from datetime import datetime, timedelta
 from pathlib import Path
+from typing import List
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Move files older than N days from source to archive.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description="Delete files older than a given age in a directory."
     )
     parser.add_argument(
-        "source",
-        type=Path,
-        help="Directory containing files to evaluate",
+        "--path",
+        required=True,
+        help="Target directory to clean up.",
     )
     parser.add_argument(
-        "archive",
-        type=Path,
-        help="Directory to receive old files (will be created if missing)",
-    )
-    parser.add_argument(
-        "-d",
         "--days",
         type=int,
-        default=30,
-        help="Consider files older than this many days as candidates",
+        required=True,
+        help="Delete files older than this many days.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print actions without moving any files",
-    )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Enable verbose output",
+        help="List files that would be deleted without removing them.",
     )
     return parser.parse_args()
 
 
-def log(message: str, *, verbose: bool = False) -> None:
-    """Print a message to stdout if verbose is True."""
-    if verbose:
-        print(message)
+def find_old_files(root: Path, age_seconds: float) -> List[Path]:
+    """Return a list of files under *root* older than *age_seconds*."""
+    now = time.time()
+    old_files = []
+    for entry in root.rglob("*"):
+        if entry.is_file():
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError as exc:
+                print(f"Warning: cannot access {entry}: {exc}", file=sys.stderr)
+                continue
+            if now - mtime > age_seconds:
+                old_files.append(entry)
+    return old_files
 
 
-def error(message: str) -> None:
-    """Print an error message to stderr."""
-    print(f"Error: {message}", file=sys.stderr)
-
-
-def is_older_than(file_path: Path, cutoff: datetime) -> bool:
-    """Return True if the file's modification time is older than cutoff."""
-    try:
-        mtime = datetime.fromtimestamp(file_path.stat().st_mtime)
-    except OSError as exc:
-        error(f"Unable to read timestamp for '{file_path}': {exc}")
-        return False
-    return mtime < cutoff
-
-
-def ensure_directory(path: Path, *, dry_run: bool, verbose: bool) -> bool:
-    """Make sure a directory exists; create it if needed (unless dry‑run)."""
-    if path.is_dir():
-        return True
-    try:
+def delete_files(files: List[Path], dry_run: bool) -> None:
+    """Delete each file in *files* unless *dry_run* is True."""
+    for file_path in files:
         if dry_run:
-            log(f"[DRY‑RUN] Would create directory: {path}", verbose=verbose)
+            print(f"[DRY RUN] Would delete: {file_path}")
         else:
-            path.mkdir(parents=True, exist_ok=True)
-            log(f"Created directory: {path}", verbose=verbose)
-        return True
-    except OSError as exc:
-        error(f"Failed to create directory '{path}': {exc}")
-        return False
-
-
-def move_file(src: Path, dst_dir: Path, *, dry_run: bool, verbose: bool) -> None:
-    """Move src into dst_dir (or simulate if dry‑run)."""
-    dst = dst_dir / src.name
-    if dry_run:
-        print(f"[DRY‑RUN] Would move: {src} -> {dst}")
-        return
-    try:
-        shutil.move(str(src), str(dst))
-        log(f"Moved: {src} -> {dst}", verbose=verbose)
-    except OSError as exc:
-        error(f"Failed to move '{src}' to '{dst}': {exc}")
+            try:
+                file_path.unlink()
+                print(f"Deleted: {file_path}")
+            except OSError as exc:
+                print(f"Error deleting {file_path}: {exc}", file=sys.stderr)
 
 
 def main() -> int:
     args = parse_args()
 
-    # Validate source directory
-    if not args.source.is_dir():
-        error(f"Source directory does not exist or is not a directory: {args.source}")
+    target_dir = Path(args.path).expanduser().resolve()
+    if not target_dir.is_dir():
+        print(f"Error: '{target_dir}' is not a directory or does not exist.", file=sys.stderr)
         return 1
 
-    # Ensure archive directory exists (or would exist in dry‑run)
-    if not ensure_directory(args.archive, dry_run=args.dry_run, verbose=args.verbose):
+    if args.days < 0:
+        print("Error: --days must be a non‑negative integer.", file=sys.stderr)
         return 1
 
-    cutoff = datetime.now() - timedelta(days=args.days)
-    log(f"Cutoff datetime: {cutoff.isoformat()}", verbose=args.verbose)
+    age_seconds = args.days * 86400  # seconds in a day
+    old_files = find_old_files(target_dir, age_seconds)
 
-    processed = 0
-    moved = 0
+    if not old_files:
+        print("No files older than the specified age were found.")
+        return 0
 
-    for entry in args.source.iterdir():
-        if entry.is_file():
-            processed += 1
-            if is_older_than(entry, cutoff):
-                move_file(entry, args.archive, dry_run=args.dry_run, verbose=args.verbose)
-                moved += 1
-            else:
-                log(f"Skipping recent file: {entry}", verbose=args.verbose)
-
-    print(
-        f"Processed {processed} file(s); {'would move' if args.dry_run else 'moved'} {moved} file(s)."
-    )
+    print(f"Found {len(old_files)} file(s) older than {args.days} day(s) in '{target_dir}':")
+    delete_files(old_files, args.dry_run)
     return 0
 
 
